@@ -9,6 +9,7 @@ import (
 
 	"github.com/xtls/xray-core/features/routing"
 	corestats "github.com/xtls/xray-core/features/stats"
+	"golang.org/x/sys/unix"
 )
 
 // Passive watchdog for balancer outbounds.
@@ -52,7 +53,7 @@ type wdTagState struct {
 	up, down   int64 // previous counter values
 	recentDown int64 // downlink during the last interval
 	strikes    int   // consecutive intervals of "we send, but nothing comes back"
-	deadUntil  int64 // unix ms until which the proxy is considered dead (0 = alive)
+	deadUntil  int64 // bootTimeMs() until which the proxy is considered dead (0 = alive)
 }
 
 type wdTraffic struct {
@@ -212,9 +213,9 @@ func (x *CoreController) watchdogTick(cfg wdConfig, states map[string]*wdTagStat
 		return
 	}
 
-	// Wall clock keeps running during device sleep, unlike the ticker (monotonic clock),
-	// so a large gap between ticks means the device was asleep.
-	now := time.Now().UnixMilli()
+	// CLOCK_BOOTTIME keeps running during device sleep, unlike the ticker (monotonic
+	// clock), so a large gap between ticks means the device was asleep.
+	now := bootTimeMs()
 	wokeUp := lastTick != 0 && now-lastTick > 2*cfg.interval.Milliseconds()
 	newTick = now
 
@@ -352,6 +353,17 @@ func (x *CoreController) watchdogDecide(cfg wdConfig, traffic map[string]*wdTraf
 	} else {
 		emitLog(LogLevelInfo, "watchdog", "balancer override -> "+desired)
 	}
+}
+
+// bootTimeMs returns milliseconds since boot, including time spent in deep sleep
+// (CLOCK_BOOTTIME, the same clock as Android's SystemClock.elapsedRealtime()).
+// Unlike the wall clock it does not jump when the user changes the time.
+func bootTimeMs() int64 {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts); err != nil {
+		return time.Now().UnixMilli() // should not happen on Android
+	}
+	return ts.Nano() / int64(time.Millisecond)
 }
 
 func wdContains(list []string, v string) bool {
