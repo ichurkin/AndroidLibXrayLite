@@ -6,6 +6,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/observatory"
+	"github.com/xtls/xray-core/features/extension"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
 	corestats "github.com/xtls/xray-core/features/stats"
@@ -325,12 +327,18 @@ func (x *CoreController) watchdogDecide(cfg wdConfig, traffic map[string]*wdTraf
 		return
 	}
 
+	// Tags that observatory/burstObservatory currently reports as not alive. They are never
+	// chosen as an override target, and the end of the watchdog's own cooldown does not
+	// bring them back. They do not trigger an override either: the balancer strategy
+	// already skips them.
+	obsDead := x.wdObservatoryDead()
+
 	var healthy []string
-	anyDead := false
+	anyDead := false // dead according to the watchdog itself (real traffic)
 	for tag := range traffic {
 		if s := states[tag]; s != nil && s.deadUntil > now {
 			anyDead = true
-		} else {
+		} else if !obsDead[tag] {
 			healthy = append(healthy, tag)
 		}
 	}
@@ -381,6 +389,36 @@ func bootTimeMs() int64 {
 		return time.Now().UnixMilli() // should not happen on Android
 	}
 	return ts.Nano() / int64(time.Millisecond)
+}
+
+// wdObservatoryDead returns the outbound tags that observatory / burstObservatory
+// currently reports as not alive. The status is read in-process (no gRPC). Outbounds that
+// have not been probed yet have no status and are not reported. Returns an empty map if
+// there is no observatory.
+func (x *CoreController) wdObservatoryDead() map[string]bool {
+	dead := make(map[string]bool)
+	inst := x.coreInstance
+	if inst == nil {
+		return dead
+	}
+	obs, ok := inst.GetFeature(extension.ObservatoryType()).(extension.Observatory)
+	if !ok || obs == nil {
+		return dead
+	}
+	msg, err := obs.GetObservation(context.Background())
+	if err != nil {
+		return dead
+	}
+	res, ok := msg.(*observatory.ObservationResult)
+	if !ok {
+		return dead
+	}
+	for _, st := range res.GetStatus() {
+		if !st.GetAlive() {
+			dead[st.GetOutboundTag()] = true
+		}
+	}
+	return dead
 }
 
 func wdContains(list []string, v string) bool {
