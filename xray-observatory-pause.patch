@@ -1,0 +1,167 @@
+--- a/app/observatory/observer.go
++++ b/app/observatory/observer.go
+@@ -7,6 +7,7 @@
+ 	"net/url"
+ 	"sort"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/common"
+@@ -35,6 +36,27 @@
+ 
+ 	ohm        outbound.Manager
+ 	dispatcher routing.Dispatcher
++
++	paused atomic.Bool
++	wake   chan struct{} // signalled when probing is resumed
++}
++
++// SetEnabled pauses (false) or resumes (true) probing without stopping the observer.
++// While paused, no probes are sent and the last known status is kept.
++// On resume the next round starts immediately.
++func (o *Observer) SetEnabled(enabled bool) {
++	o.paused.Store(!enabled)
++	if enabled {
++		select {
++		case o.wake <- struct{}{}:
++		default:
++		}
++	}
++}
++
++// IsEnabled reports whether probing is currently enabled.
++func (o *Observer) IsEnabled() bool {
++	return !o.paused.Load()
+ }
+ 
+ func (o *Observer) GetObservation(ctx context.Context) (proto.Message, error) {
+@@ -62,6 +84,15 @@
+ 
+ func (o *Observer) background() {
+ 	for !o.finished.Done() {
++		if o.paused.Load() {
++			select {
++			case <-o.finished.Wait():
++				return
++			case <-o.wake:
++			}
++			continue
++		}
++
+ 		hs, ok := o.ohm.(outbound.HandlerSelector)
+ 		if !ok {
+ 			errors.LogInfo(o.ctx, "outbound.Manager is not a HandlerSelector")
+@@ -80,6 +111,9 @@
+ 		if !o.config.EnableConcurrency {
+ 			sort.Strings(outbounds)
+ 			for _, v := range outbounds {
++				if o.paused.Load() {
++					break
++				}
+ 				result := o.probe(v)
+ 				o.updateStatusForResult(v, &result)
+ 				if o.finished.Done() {
+@@ -233,6 +267,7 @@
+ 		ctx:        ctx,
+ 		ohm:        outboundManager,
+ 		dispatcher: dispatcher,
++		wake:       make(chan struct{}, 1),
+ 	}, nil
+ }
+ 
+--- a/app/observatory/burst/burstobserver.go
++++ b/app/observatory/burst/burstobserver.go
+@@ -28,6 +28,36 @@
+ 	ohm outbound.Manager
+ }
+ 
++func (o *Observer) selectTags() ([]string, error) {
++	hs, ok := o.ohm.(outbound.HandlerSelector)
++	if !ok {
++		return nil, errors.New("outbound.Manager is not a HandlerSelector")
++	}
++	return hs.Select(o.config.SubjectSelector), nil
++}
++
++// SetEnabled pauses (false) or resumes (true) scheduled health checks without stopping
++// the observer. A round that is already running is allowed to finish; the last known
++// results are kept. On resume a check of all selected outbounds is started immediately.
++func (o *Observer) SetEnabled(enabled bool) {
++	wasPaused := o.hp.paused.Swap(!enabled)
++	if enabled && wasPaused && o.config != nil && len(o.config.SubjectSelector) != 0 {
++		go func() {
++			tags, err := o.selectTags()
++			if err != nil {
++				errors.LogWarning(o.ctx, "error select outbounds for health check on resume: ", err)
++				return
++			}
++			o.hp.Check(tags)
++		}()
++	}
++}
++
++// IsEnabled reports whether scheduled health checks are currently enabled.
++func (o *Observer) IsEnabled() bool {
++	return !o.hp.paused.Load()
++}
++
+ func (o *Observer) GetObservation(ctx context.Context) (proto.Message, error) {
+ 	return &observatory.ObservationResult{Status: o.createResult()}, nil
+ }
+@@ -65,16 +95,7 @@
+ func (o *Observer) Start() error {
+ 	if o.config != nil && len(o.config.SubjectSelector) != 0 {
+ 		o.finished = done.New()
+-		o.hp.StartScheduler(func() ([]string, error) {
+-			hs, ok := o.ohm.(outbound.HandlerSelector)
+-			if !ok {
+-
+-				return nil, errors.New("outbound.Manager is not a HandlerSelector")
+-			}
+-
+-			outbounds := hs.Select(o.config.SubjectSelector)
+-			return outbounds, nil
+-		})
++		o.hp.StartScheduler(o.selectTags)
+ 	}
+ 	return nil
+ }
+--- a/app/observatory/burst/healthping.go
++++ b/app/observatory/burst/healthping.go
+@@ -5,6 +5,7 @@
+ 	"fmt"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/common/dice"
+@@ -29,6 +30,7 @@
+ 	access      sync.Mutex
+ 	ticker      *time.Ticker
+ 	tickerClose chan struct{}
++	paused      atomic.Bool
+ 
+ 	Settings *HealthPingSettings
+ 	Results  map[string]*HealthPingRTTS
+@@ -94,6 +96,9 @@
+ 	h.ticker = ticker
+ 	h.tickerClose = tickerClose
+ 	go func() {
++		if h.paused.Load() {
++			return
++		}
+ 		tags, err := selector()
+ 		if err != nil {
+ 			errors.LogWarning(h.ctx, "error select outbounds for initial health check: ", err)
+@@ -105,6 +110,9 @@
+ 	go func() {
+ 		for {
+ 			go func() {
++				if h.paused.Load() {
++					return
++				}
+ 				tags, err := selector()
+ 				if err != nil {
+ 					errors.LogWarning(h.ctx, "error select outbounds for scheduled health check: ", err)
