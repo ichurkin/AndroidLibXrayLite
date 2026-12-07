@@ -161,6 +161,7 @@ func (x *CoreController) StopWatchdog() {
 
 func (x *CoreController) watchdogLoop(ctx context.Context, cfg wdConfig, done chan struct{}) {
 	defer close(done)
+	defer wdClearDead(x)
 
 	states := make(map[string]*wdTagState)
 	var lastTick int64
@@ -286,6 +287,7 @@ func (x *CoreController) watchdogTick(cfg wdConfig, states map[string]*wdTagStat
 
 		if s.strikes >= cfg.strikesToDead {
 			s.deadUntil = now + cfg.cooldown.Milliseconds()
+			wdSetDead(x, tag, s.deadUntil) // published for CountActiveProxies etc.
 			s.strikes = 0
 			emitLog(LogLevelWarning, "watchdog", fmt.Sprintf("%s marked dead for %s", tag, cfg.cooldown))
 		}
