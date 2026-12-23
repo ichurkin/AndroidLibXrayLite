@@ -92,22 +92,24 @@ func GetDroppedLogCount() int64 {
 func init() {
 	go dispatchLoop()
 
-	// Replace the console and file log creators with ones that also feed the listener.
-	// This runs after the init() of app/log (imported packages are initialized first),
-	// and the creators are looked up when a core instance starts, so it is always active.
+	// Wrap the console and file log creators so that they also feed the listener.
+	// app/log exposes its creators as the HandlerCreators map; the original creators are
+	// kept and called, so console/file output works exactly as before. The creators are
+	// looked up when a core instance starts, so this is always active.
 	// LogType_None is intentionally left untouched: "none" keeps meaning "no logs".
-	_ = applog.RegisterHandlerCreator(applog.LogType_Console,
-		func(lt applog.LogType, o applog.HandlerCreatorOptions) (xlog.Handler, error) {
-			return &listenerHandler{inner: xlog.NewLogger(xlog.CreateStdoutLogWriter())}, nil
-		})
-	_ = applog.RegisterHandlerCreator(applog.LogType_File,
-		func(lt applog.LogType, o applog.HandlerCreatorOptions) (xlog.Handler, error) {
-			w, err := xlog.CreateFileLogWriter(o.Path)
-			if err != nil {
-				return nil, err
+	for _, lt := range []applog.LogType{applog.LogType_Console, applog.LogType_File} {
+		prev := applog.HandlerCreators[lt]
+		if prev == nil {
+			continue
+		}
+		applog.HandlerCreators[lt] = func(t applog.LogType, o applog.HandlerCreatorOptions) (xlog.Handler, error) {
+			h, err := prev(t, o)
+			if err != nil || h == nil {
+				return h, err
 			}
-			return &listenerHandler{inner: xlog.NewLogger(w)}, nil
-		})
+			return &listenerHandler{inner: h}, nil
+		}
+	}
 }
 
 func dispatchLoop() {
@@ -156,7 +158,7 @@ func (h *listenerHandler) Handle(msg xlog.Message) {
 
 // Close implements common.Closable so the core can close the underlying writer.
 func (h *listenerHandler) Close() error {
-	return common.Close(h.inner)
+	return common.CloseIfExists(h.inner)
 }
 
 func classifyMessage(msg xlog.Message) (level int32, source string, text string) {

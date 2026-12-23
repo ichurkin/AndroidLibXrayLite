@@ -14,41 +14,25 @@ import (
   corenet "github.com/xtls/xray-core/common/net"
   "github.com/xtls/xray-core/common/serial"
   core "github.com/xtls/xray-core/core"
-  corestats "github.com/xtls/xray-core/features/stats"
+  corestats "github.com/xtls/xray-core/app/stats"
   coreserial "github.com/xtls/xray-core/infra/conf/serial"
 )
 
-// Constants for environment variables
-const (
-  defaultTimeoutSec    = 9
-)
-
-
-// QueryStats retrieves and resets traffic statistics for a specific outbound tag and direction
-// Returns the accumulated traffic value and resets the counter to zero
-// Returns 0 if the stats manager is not initialized or the counter doesn't exist
-func (x *CoreController) QueryStats(tag string, direct string) int64 {
-  if x.statsManager == nil {
-    return 0
-  }
-  counter := x.statsManager.GetCounter(fmt.Sprintf("outbound>>>%s>>>traffic>>>%s", tag, direct))
-  if counter == nil {
-    return 0
-  }
-  return counter.Set(0)
-}
+const delayProbeTimeout = 9 * time.Second
 
 // QueryAllOutboundTrafficStats retrieves and resets all outbound traffic counters.
 // Returns a single-line text in format: tag,direction,value;tag,direction,value;
 // Returns an empty string if the stats manager is not initialized or no counters exist.
 func (x *CoreController) QueryAllOutboundTrafficStats() string {
-  if x.statsManager == nil {
+  x.mu.Lock()
+  defer x.mu.Unlock()
+  if x.stats == nil {
     return ""
   }
 
   var b strings.Builder
 
-  x.statsManager.VisitCounters(func(name string, counter corestats.Counter) bool {
+  x.stats.VisitCounters(func(name string, counter corestats.Counter) bool {
     parts := strings.Split(name, ">>>")
     if len(parts) != 4 || parts[0] != "outbound" || parts[2] != "traffic" {
       return true
@@ -76,33 +60,66 @@ func (x *CoreController) QueryAllOutboundTrafficStats() string {
 // Uses a 12-second timeout context and returns the round-trip time in milliseconds
 // An error is returned if the connection fails or returns an unexpected status
 func (x *CoreController) MeasureDelay(url string) (int64, error) {
-  return x.MeasureDelayTo(url, defaultTimeoutSec)
+  return x.MeasureDelayTo(url, delayProbeTimeout)
 }
 
 // MeasureDelay measures network latency to a specified URL through the current core instance
 // Uses a 12-second timeout context and returns the round-trip time in milliseconds
 // An error is returned if the connection fails or returns an unexpected status
-func (x *CoreController) MeasureDelayTo(url string, timeoutSeconds int32) (int64, error) {
-  timeout := time.Duration(timeoutSeconds) * time.Second
-  ctx, cancel := context.WithTimeout(context.Background(), timeout)
+func (x *CoreController) MeasureDelayTo(url string, timeout time.Duration) (int64, error) {
+  x.mu.Lock()
+  instance := x.instance
+  if instance == nil {
+    x.mu.Unlock()
+    return -1, errors.New("core instance is nil")
+  }
+  ctx, cancel := context.WithTimeout(x.probeContext, timeout)
+  x.probes.Add(1)
+  x.mu.Unlock()
+  defer x.probes.Done()
   defer cancel()
 
-  return measureInstDelay(ctx, x.coreInstance, url, timeout)
+  return measureInstDelay(ctx, instance, url, timeout)
 }
 
 // MeasureOutboundDelay measures the outbound delay for a given configuration and URL
 func MeasureOutboundDelay(ConfigureFileContent string, url string) (int64, error) {
-  return MeasureOutboundDelayTo(ConfigureFileContent, url, defaultTimeoutSec)
+  return MeasureOutboundDelayTo(ConfigureFileContent, url, delayProbeTimeout)
 }
 
-// MeasureOutboundDelayTo measures the outbound delay for a given configuration, URL and timeout
-func MeasureOutboundDelayTo(ConfigureFileContent string, url string, timeoutSeconds int32) (int64, error) {
-  config, err := coreserial.LoadJSONConfig(strings.NewReader(ConfigureFileContent))
+// MeasureOutboundDelayTo measures the outbound delay for a given configuration and URL
+func MeasureOutboundDelayTo(ConfigureFileContent string, url string, timeout time.Duration) (int64, error) {
+  ctx, cancel := context.WithTimeout(context.Background(), timeout)
+  inst, err := newProbeInstance(ctx, ConfigureFileContent)
   if err != nil {
-    return -1, fmt.Errorf("config load error: %w", err)
+    cancel()
+    return -1, err
+  }
+  defer func() {
+    cancel()
+    inst.Close()
+  }()
+  if err := ctx.Err(); err != nil {
+    return -1, err
+  }
+  if err := inst.Start(); err != nil {
+    return -1, fmt.Errorf("startup failed: %w", err)
+  }
+  return measureInstDelay(ctx, inst, url, timeout)
+}
+
+func newProbeInstance(ctx context.Context, configContent string) (*core.Instance, error) {
+  coreInitMu.Lock()
+  defer coreInitMu.Unlock()
+
+  if err := ctx.Err(); err != nil {
+    return nil, err
+  }
+  config, err := coreserial.LoadJSONConfig(strings.NewReader(configContent))
+  if err != nil {
+    return nil, fmt.Errorf("config load error: %w", err)
   }
 
-  // Simplify config for testing
   config.Inbound = nil
   var essentialApp []*serial.TypedMessage
   for _, app := range config.App {
@@ -114,26 +131,31 @@ func MeasureOutboundDelayTo(ConfigureFileContent string, url string, timeoutSeco
   }
   config.App = essentialApp
 
-  inst, err := core.New(config)
+  if err := ctx.Err(); err != nil {
+    return nil, err
+  }
+  inst, err := core.NewWithContext(ctx, config)
   if err != nil {
-    return -1, fmt.Errorf("instance creation failed: %w", err)
+    return nil, fmt.Errorf("instance creation failed: %w", err)
   }
-
-  if err := inst.Start(); err != nil {
-    return -1, fmt.Errorf("startup failed: %w", err)
-  }
-  defer inst.Close()
-  return measureInstDelay(context.Background(), inst, url, time.Duration(timeoutSeconds)*time.Second)
+  return inst, nil
 }
+
+// measureInstDelay measures the delay for an instance to a given URL
 func measureInstDelay(ctx context.Context, inst *core.Instance, url string, timeout time.Duration) (int64, error) {
-  if inst == nil {
-    return -1, errors.New("core instance is nil")
+  if url == "" {
+    url = "https://www.google.com/generate_204"
   }
 
   tr := &http.Transport{
     TLSHandshakeTimeout: timeout,
     DisableKeepAlives:   false,
-    DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+    DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+      // Dials can outlive individual HTTP requests. Bind Xray's
+      // connection to the shared probe context.
+      if err := ctx.Err(); err != nil {
+        return nil, err
+      }
       dest, err := corenet.ParseDestination(fmt.Sprintf("%s:%s", network, addr))
       if err != nil {
         return nil, err
@@ -142,36 +164,23 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string, time
     },
   }
 
-  client := &http.Client{
-    Transport: tr,
-    Timeout:   timeout,
-  }
-
-  if url == "" {
-    url = "https://www.google.com/generate_204"
-  }
-
-  req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-  if err != nil {
-    return -1, fmt.Errorf("failed to create HTTP request: %w", err)
-  }
+  client := &http.Client{Transport: tr}
 
   var minDuration int64 = -1
   success := false
   var lastErr error
 
-  // Add exception handling and increase retry attempts
+  defer tr.CloseIdleConnections()
+
   const attempts = 2
   for i := 0; i < attempts; i++ {
-    select {
-    case <-ctx.Done():
-      // Return immediately when context is canceled
-      if !success {
-        return -1, ctx.Err()
-      }
-      return minDuration, nil
-    default:
-      // Continue execution
+    if ctx.Err() != nil {
+      break
+    }
+
+    req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+    if err != nil {
+      return -1, fmt.Errorf("failed to create HTTP request: %w", err)
     }
 
     start := time.Now()
@@ -181,20 +190,15 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string, time
       continue
     }
 
-    // Ensure response body is closed
-    defer func(resp *http.Response) {
-      if resp != nil && resp.Body != nil {
-        resp.Body.Close()
-      }
-    }(resp)
-
     if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+      resp.Body.Close()
       lastErr = fmt.Errorf("invalid status: %s", resp.Status)
       continue
     }
 
-    // Handle possible errors when reading response body
-    if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+    _, err = io.Copy(io.Discard, resp.Body)
+    resp.Body.Close()
+    if err != nil {
       lastErr = fmt.Errorf("failed to read response body: %w", err)
       continue
     }
@@ -205,6 +209,9 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string, time
     }
 
     success = true
+  }
+  if err := ctx.Err(); err != nil && (!success || errors.Is(err, context.Canceled)) {
+    return -1, err
   }
   if !success {
     return -1, lastErr
