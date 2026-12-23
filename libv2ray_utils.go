@@ -60,13 +60,19 @@ func (x *CoreController) QueryAllOutboundTrafficStats() string {
 // Uses a 12-second timeout context and returns the round-trip time in milliseconds
 // An error is returned if the connection fails or returns an unexpected status
 func (x *CoreController) MeasureDelay(url string) (int64, error) {
-  return x.MeasureDelayTo(url, delayProbeTimeout)
+  return x.MeasureDelayInternal(url, delayProbeTimeout)
+}
+// MeasureDelay measures network latency to a specified URL through the current core instance
+// Uses a 12-second timeout context and returns the round-trip time in milliseconds
+// An error is returned if the connection fails or returns an unexpected status
+func (x *CoreController) MeasureDelayTo(url string, timeoutSeconds int32) (int64, error) {
+  return x.MeasureDelayInternal(url, time.Duration(timeoutSeconds) * time.Second)
 }
 
 // MeasureDelay measures network latency to a specified URL through the current core instance
 // Uses a 12-second timeout context and returns the round-trip time in milliseconds
 // An error is returned if the connection fails or returns an unexpected status
-func (x *CoreController) MeasureDelayTo(url string, timeout time.Duration) (int64, error) {
+func (x *CoreController) MeasureDelayInternal(url string, timeout time.Duration) (int64, error) {
   x.mu.Lock()
   instance := x.instance
   if instance == nil {
@@ -84,11 +90,16 @@ func (x *CoreController) MeasureDelayTo(url string, timeout time.Duration) (int6
 
 // MeasureOutboundDelay measures the outbound delay for a given configuration and URL
 func MeasureOutboundDelay(ConfigureFileContent string, url string) (int64, error) {
-  return MeasureOutboundDelayTo(ConfigureFileContent, url, delayProbeTimeout)
+  return MeasureOutboundDelayInternal(ConfigureFileContent, url, delayProbeTimeout)
+}
+
+// MeasureOutboundDelay measures the outbound delay for a given configuration and URL
+func MeasureOutboundDelayTo(ConfigureFileContent string, url string, timeoutSeconds int32) (int64, error) {
+  return MeasureOutboundDelayInternal(ConfigureFileContent, url, time.Duration(timeoutSeconds) * time.Second)
 }
 
 // MeasureOutboundDelayTo measures the outbound delay for a given configuration and URL
-func MeasureOutboundDelayTo(ConfigureFileContent string, url string, timeout time.Duration) (int64, error) {
+func MeasureOutboundDelayInternal(ConfigureFileContent string, url string, timeout time.Duration) (int64, error) {
   ctx, cancel := context.WithTimeout(context.Background(), timeout)
   inst, err := newProbeInstance(ctx, ConfigureFileContent)
   if err != nil {
