@@ -21,7 +21,7 @@ type observatoryToggler interface {
 }
 
 func (x *CoreController) observatoryToggler() (observatoryToggler, error) {
-	inst := x.coreInstance
+	inst := x.instance
 	if inst == nil {
 		return nil, fmt.Errorf("core instance is nil")
 	}

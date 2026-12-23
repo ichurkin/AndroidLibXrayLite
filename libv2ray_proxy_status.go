@@ -61,7 +61,7 @@ func (x *CoreController) proxyStatuses(outboundPrefix string) ([]proxyStatus, er
 	if outboundPrefix == "" {
 		return nil, fmt.Errorf("outboundPrefix must not be empty")
 	}
-	inst := x.coreInstance
+	inst := x.instance
 	if inst == nil || inst.Outbound == nil {
 		return nil, fmt.Errorf("outbound manager is not available")
 	}

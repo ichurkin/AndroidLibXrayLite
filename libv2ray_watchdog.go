@@ -99,7 +99,7 @@ func (x *CoreController) StartWatchdogEx(
 	if balancerTag == "" || outboundPrefix == "" {
 		return fmt.Errorf("watchdog: balancerTag and outboundPrefix must not be empty")
 	}
-	if inst := x.coreInstance; inst == nil || inst.Stats == nil {
+	if inst := x.instance; inst == nil || inst.Stats == nil {
 		return fmt.Errorf("watchdog: stats manager is not initialized")
 	}
 
@@ -193,7 +193,7 @@ func (x *CoreController) watchdogLoop(ctx context.Context, cfg wdConfig, done ch
 // wdOverrider returns the router of the current core instance.
 // It is looked up on every tick because the instance can be restarted.
 func (x *CoreController) wdOverrider() (*router.Router, error) {
-	inst := x.coreInstance
+	inst := x.instance
 	if inst == nil || inst.Router == nil {
 		return nil, fmt.Errorf("router is not available")
 	}
@@ -209,7 +209,7 @@ func (x *CoreController) watchdogTick(cfg wdConfig, states map[string]*wdTagStat
 		}
 	}()
 
-	inst := x.coreInstance
+	inst := x.instance
 	if inst == nil || inst.Stats == nil {
 		return
 	}
@@ -381,7 +381,7 @@ func bootTimeMs() int64 {
 // there is no observatory.
 func (x *CoreController) wdObservatoryDead() map[string]bool {
 	dead := make(map[string]bool)
-	inst := x.coreInstance
+	inst := x.instance
 	if inst == nil || inst.Observatory == nil {
 		return dead
 	}
