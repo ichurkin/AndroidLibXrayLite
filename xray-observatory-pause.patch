@@ -1,0 +1,147 @@
+--- a/app/observatory/observer.go
++++ b/app/observatory/observer.go
+@@ -8,6 +8,7 @@
+ 	"slices"
+ 	"sort"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/app/outbound"
+@@ -30,6 +31,27 @@
+ 
+ 	ohm        outbound.Manager
+ 	dispatcher routing.Dispatcher
++
++	paused atomic.Bool
++	wake   chan struct{} // signalled when probing is resumed
++}
++
++// SetEnabled pauses (false) or resumes (true) probing without stopping the observer.
++// While paused, no probes are sent and the last known status is kept.
++// On resume the next round starts immediately.
++func (o *Observer) SetEnabled(enabled bool) {
++	o.paused.Store(!enabled)
++	if enabled {
++		select {
++		case o.wake <- struct{}{}:
++		default:
++		}
++	}
++}
++
++// IsEnabled reports whether probing is currently enabled.
++func (o *Observer) IsEnabled() bool {
++	return !o.paused.Load()
+ }
+ 
+ func (o *Observer) GetObservation(ctx context.Context) (proto.Message, error) {
+@@ -61,6 +83,15 @@
+ 
+ func (o *Observer) background() {
+ 	for o.ctx.Err() == nil {
++		if o.paused.Load() {
++			select {
++			case <-o.ctx.Done():
++				return
++			case <-o.wake:
++			}
++			continue
++		}
++
+ 		outbounds := o.ohm.Select(o.config.SubjectSelector)
+ 
+ 		o.clearRemovedOutbounds(outbounds)
+@@ -81,6 +112,9 @@
+ 		if !o.config.EnableConcurrency {
+ 			sort.Strings(outbounds)
+ 			for _, v := range outbounds {
++				if o.paused.Load() {
++					break
++				}
+ 				result := o.probe(v)
+ 				o.updateStatusForResult(v, &result)
+ 				if !o.sleep(sleepTime) {
+@@ -227,5 +261,6 @@
+ 		cancel:     cancel,
+ 		ohm:        outboundManager,
+ 		dispatcher: dispatcher,
++		wake:       make(chan struct{}, 1),
+ 	}
+ }
+--- a/app/observatory/burst/burstobserver.go
++++ b/app/observatory/burst/burstobserver.go
+@@ -23,6 +23,31 @@
+ 	ohm outbound.Manager
+ }
+ 
++func (o *Observer) selectTags() ([]string, error) {
++	return o.ohm.Select(o.config.SubjectSelector), nil
++}
++
++// SetEnabled pauses (false) or resumes (true) health checks without stopping the observer.
++// Pausing cancels the round that is in progress and keeps the last known results.
++// On resume a check of all selected outbounds is started immediately.
++func (o *Observer) SetEnabled(enabled bool) {
++	wasPaused := o.hp.paused.Swap(!enabled)
++	if !enabled {
++		if cancel := o.hp.cancelPending.Load(); cancel != nil {
++			(*cancel)()
++		}
++		return
++	}
++	if wasPaused && o.config != nil && len(o.config.SubjectSelector) != 0 {
++		go o.hp.Check(o.ohm.Select(o.config.SubjectSelector))
++	}
++}
++
++// IsEnabled reports whether health checks are currently enabled.
++func (o *Observer) IsEnabled() bool {
++	return !o.hp.paused.Load()
++}
++
+ func (o *Observer) GetObservation(ctx context.Context) (proto.Message, error) {
+ 	return &observatory.ObservationResult{Status: o.createResult()}, nil
+ }
+@@ -60,10 +85,7 @@
+ func (o *Observer) Start() error {
+ 	if o.config != nil && len(o.config.SubjectSelector) != 0 {
+ 		o.finished = done.New()
+-		o.hp.StartScheduler(func() ([]string, error) {
+-			outbounds := o.ohm.Select(o.config.SubjectSelector)
+-			return outbounds, nil
+-		})
++		o.hp.StartScheduler(o.selectTags)
+ 	}
+ 	return nil
+ }
+--- a/app/observatory/burst/healthping.go
++++ b/app/observatory/burst/healthping.go
+@@ -31,6 +31,7 @@
+ 	dispatcher    routing.Dispatcher
+ 	access        sync.Mutex
+ 	ticker        *time.Ticker
++	paused        atomic.Bool
+ 
+ 	Settings *HealthPingSettings
+ 	Results  map[string]*HealthPingRTTS
+@@ -98,6 +99,9 @@
+ 
+ 	// init run to get a fast check result
+ 	go func() {
++		if h.paused.Load() {
++			return
++		}
+ 		tags, err := selector()
+ 		if err != nil {
+ 			errors.LogWarning(h.ctx, "error select outbounds for initial health check: ", err)
+@@ -109,6 +113,9 @@
+ 	go func() {
+ 		for {
+ 			go func() {
++				if h.paused.Load() {
++					return
++				}
+ 				tags, err := selector()
+ 				if err != nil {
+ 					errors.LogWarning(h.ctx, "error select outbounds for scheduled health check: ", err)

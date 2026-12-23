@@ -8,13 +8,15 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/observatory"
-	"github.com/xtls/xray-core/features/extension"
-	"github.com/xtls/xray-core/features/routing"
-	corestats "github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/app/stats"
 	"golang.org/x/sys/unix"
 )
 
 // Passive watchdog for balancer outbounds.
+//
+// Version for Xray-Core v26.12.22 and newer: the features/* packages are gone and the
+// core instance exposes its components directly (Stats, Router, Outbound, Observatory).
 //
 // It watches real user traffic per outbound through the in-process stats manager
 // (no gRPC) and, when a proxy looks stuck, pins the balancer to a healthy one via
@@ -97,7 +99,7 @@ func (x *CoreController) StartWatchdogEx(
 	if balancerTag == "" || outboundPrefix == "" {
 		return fmt.Errorf("watchdog: balancerTag and outboundPrefix must not be empty")
 	}
-	if x.statsManager == nil {
+	if inst := x.coreInstance; inst == nil || inst.Stats == nil {
 		return fmt.Errorf("watchdog: stats manager is not initialized")
 	}
 
@@ -188,18 +190,14 @@ func (x *CoreController) watchdogLoop(ctx context.Context, cfg wdConfig, done ch
 	}
 }
 
-// wdOverrider returns the router of the current core instance as a BalancerOverrider.
+// wdOverrider returns the router of the current core instance.
 // It is looked up on every tick because the instance can be restarted.
-func (x *CoreController) wdOverrider() (routing.BalancerOverrider, error) {
+func (x *CoreController) wdOverrider() (*router.Router, error) {
 	inst := x.coreInstance
-	if inst == nil {
-		return nil, fmt.Errorf("core instance is nil")
+	if inst == nil || inst.Router == nil {
+		return nil, fmt.Errorf("router is not available")
 	}
-	bo, ok := inst.GetFeature(routing.RouterType()).(routing.BalancerOverrider)
-	if !ok || bo == nil {
-		return nil, fmt.Errorf("router does not support balancer override")
-	}
-	return bo, nil
+	return inst.Router, nil
 }
 
 // watchdogTick performs one measurement and returns the timestamp of this tick (unix ms).
@@ -211,10 +209,11 @@ func (x *CoreController) watchdogTick(cfg wdConfig, states map[string]*wdTagStat
 		}
 	}()
 
-	sm := x.statsManager
-	if sm == nil {
+	inst := x.coreInstance
+	if inst == nil || inst.Stats == nil {
 		return
 	}
+	sm := inst.Stats
 
 	// CLOCK_BOOTTIME keeps running during device sleep, unlike the ticker (monotonic
 	// clock), so a large gap between ticks means the device was asleep.
@@ -224,7 +223,7 @@ func (x *CoreController) watchdogTick(cfg wdConfig, states map[string]*wdTagStat
 
 	// Collect current counters: tag -> {up, down}.
 	traffic := make(map[string]*wdTraffic)
-	sm.VisitCounters(func(name string, c corestats.Counter) bool {
+	sm.VisitCounters(func(name string, c stats.Counter) bool {
 		// name format: outbound>>>proxy-1>>>traffic>>>uplink
 		parts := strings.Split(name, ">>>")
 		if len(parts) != 4 || parts[0] != "outbound" || parts[2] != "traffic" {
@@ -383,14 +382,10 @@ func bootTimeMs() int64 {
 func (x *CoreController) wdObservatoryDead() map[string]bool {
 	dead := make(map[string]bool)
 	inst := x.coreInstance
-	if inst == nil {
+	if inst == nil || inst.Observatory == nil {
 		return dead
 	}
-	obs, ok := inst.GetFeature(extension.ObservatoryType()).(extension.Observatory)
-	if !ok || obs == nil {
-		return dead
-	}
-	msg, err := obs.GetObservation(context.Background())
+	msg, err := inst.Observatory.GetObservation(context.Background())
 	if err != nil {
 		return dead
 	}

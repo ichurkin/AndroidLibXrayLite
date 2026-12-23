@@ -5,8 +5,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-
-	"github.com/xtls/xray-core/features/outbound"
 )
 
 // Proxy status queries.
@@ -64,19 +62,11 @@ func (x *CoreController) proxyStatuses(outboundPrefix string) ([]proxyStatus, er
 		return nil, fmt.Errorf("outboundPrefix must not be empty")
 	}
 	inst := x.coreInstance
-	if inst == nil {
-		return nil, fmt.Errorf("core instance is nil")
-	}
-	om, ok := inst.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	if !ok {
+	if inst == nil || inst.Outbound == nil {
 		return nil, fmt.Errorf("outbound manager is not available")
 	}
-	hs, ok := om.(outbound.HandlerSelector)
-	if !ok {
-		return nil, fmt.Errorf("outbound manager does not support selection by prefix")
-	}
 
-	tags := append([]string(nil), hs.Select([]string{outboundPrefix})...)
+	tags := append([]string(nil), inst.Outbound.Select([]string{outboundPrefix})...)
 	sort.Slice(tags, func(i, j int) bool { return naturalLess(tags[i], tags[j]) })
 
 	obsDead := x.wdObservatoryDead()
